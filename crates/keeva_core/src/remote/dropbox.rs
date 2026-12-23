@@ -334,11 +334,34 @@ pub(crate) fn download_request(
     request
         .headers
         .retain(|header| header.name != "Content-Type");
-    request.headers.push(HttpHeader {
-        name: "Dropbox-API-Arg".into(),
-        value: Zeroizing::new(serde_json::json!({"path":file_id}).to_string()),
-    });
+    request
+        .headers
+        .push(dropbox_api_arg(&serde_json::json!({"path":file_id}))?);
     Ok(request)
+}
+
+/// Serialize Dropbox arguments as ASCII-only JSON for use in HTTP headers.
+fn dropbox_api_arg(value: &serde_json::Value) -> Result<HttpHeader, RemoteError> {
+    let json =
+        Zeroizing::new(serde_json::to_string(value).map_err(|_| RemoteError::InvalidResponse)?);
+    let mut escaped = String::with_capacity(json.len());
+    for character in json.chars() {
+        let code_point = character as u32;
+        if code_point <= 0x7e {
+            escaped.push(character);
+        } else if code_point <= 0xffff {
+            escaped.push_str(&format!("\\u{code_point:04x}"));
+        } else {
+            let scalar = code_point - 0x10000;
+            let high_surrogate = 0xd800 + (scalar >> 10);
+            let low_surrogate = 0xdc00 + (scalar & 0x3ff);
+            escaped.push_str(&format!("\\u{high_surrogate:04x}\\u{low_surrogate:04x}"));
+        }
+    }
+    Ok(HttpHeader {
+        name: "Dropbox-API-Arg".into(),
+        value: Zeroizing::new(escaped),
+    })
 }
 
 #[derive(Deserialize)]
@@ -437,18 +460,12 @@ pub(crate) fn upload_request(
     {
         header.value = Zeroizing::new("application/octet-stream".into());
     }
-    request.headers.push(HttpHeader {
-        name: "Dropbox-API-Arg".into(),
-        value: Zeroizing::new(
-            serde_json::json!({
-                "path": file_id,
-                "mode": {".tag": "update", "update": version.0},
-                "autorename": false,
-                "strict_conflict": true,
-            })
-            .to_string(),
-        ),
-    });
+    request.headers.push(dropbox_api_arg(&serde_json::json!({
+        "path": file_id,
+        "mode": {".tag": "update", "update": version.0},
+        "autorename": false,
+        "strict_conflict": true,
+    }))?);
     Ok(request)
 }
 
@@ -484,18 +501,12 @@ pub(crate) fn upload_create_request(
     {
         header.value = Zeroizing::new("application/octet-stream".into());
     }
-    request.headers.push(HttpHeader {
-        name: "Dropbox-API-Arg".into(),
-        value: Zeroizing::new(
-            serde_json::json!({
-                "path": path,
-                "mode": "add",
-                "autorename": false,
-                "strict_conflict": true,
-            })
-            .to_string(),
-        ),
-    });
+    request.headers.push(dropbox_api_arg(&serde_json::json!({
+        "path": path,
+        "mode": "add",
+        "autorename": false,
+        "strict_conflict": true,
+    }))?);
     Ok(request)
 }
 

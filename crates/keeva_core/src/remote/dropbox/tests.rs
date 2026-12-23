@@ -1,5 +1,8 @@
 use super::*;
-use crate::http::HttpMethod;
+use crate::http::{
+    HttpMethod, HttpTransport, HttpWireFailure, HttpWireRequest, HttpWireResponse, SliceWireBody,
+};
+use std::sync::Mutex;
 
 fn connection() -> ConnectionRecord {
     ConnectionRecord {
@@ -34,6 +37,31 @@ fn header<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case(name))
         .map(|header| header.value.as_str())
+}
+
+#[derive(Default)]
+struct CapturingTransport {
+    api_args: Mutex<Vec<String>>,
+}
+
+impl HttpTransport for CapturingTransport {
+    fn send_once(
+        &self,
+        request: &HttpWireRequest<'_>,
+    ) -> Result<HttpWireResponse, HttpWireFailure> {
+        let api_arg = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Dropbox-API-Arg"))
+            .map(|(_, value)| value.to_string())
+            .expect("Dropbox request must include its API argument header");
+        self.api_args.lock().unwrap().push(api_arg);
+        Ok(HttpWireResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: Box::new(SliceWireBody::from_slice(&[])),
+        })
+    }
 }
 
 fn source() -> VaultSource {
@@ -485,6 +513,86 @@ fn create_upload_requires_non_overwrite_mode_and_valid_input() {
             Err(RemoteError::TooLarge)
         ),
         "creation upload must reject a database above the shared size limit"
+    );
+}
+
+#[test]
+fn upload_create_api_arg_escapes_unicode_and_passes_shared_http_validation() {
+    let paths = [
+        ("/", "我的密码库", "/我的密码库.kdbx"),
+        ("/团队/重要🔐", "密码库", "/团队/重要🔐/密码库.kdbx"),
+    ];
+    for (folder, name, expected_path) in paths {
+        let (path, _) = join_vault_path(folder, name).unwrap();
+        assert_eq!(path, expected_path);
+        let request = upload_create_request(
+            &connection(),
+            &secret(),
+            &path,
+            Zeroizing::new(vec![1, 2, 3]),
+        )
+        .unwrap();
+        let encoded = header(&request, "Dropbox-API-Arg")
+            .expect("create request must include its API argument header")
+            .to_owned();
+        assert!(
+            encoded.bytes().all(|byte| (0x20..0x7f).contains(&byte)),
+            "Dropbox API argument header must contain only visible ASCII"
+        );
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded["path"].as_str(), Some(expected_path));
+
+        let transport = CapturingTransport::default();
+        let (result, _) = crate::http::execute(request, &transport, &crate::SystemClock::default());
+        assert!(
+            result.is_ok(),
+            "shared HTTP policy must accept the encoded Dropbox API argument"
+        );
+        assert_eq!(
+            transport.api_args.lock().unwrap().as_slice(),
+            std::slice::from_ref(&encoded)
+        );
+    }
+}
+
+#[test]
+fn dropbox_api_arg_escapes_delete_and_passes_shared_http_validation() {
+    let path = format!("/Synthetic{}Vault.kdbx", '\u{007f}');
+    let value = serde_json::json!({"path": path});
+    let api_arg = dropbox_api_arg(&value).unwrap();
+    assert!(
+        api_arg
+            .value
+            .bytes()
+            .all(|byte| (0x20..0x7f).contains(&byte)),
+        "Dropbox API argument must encode the delete control byte"
+    );
+    let decoded: serde_json::Value = serde_json::from_str(&api_arg.value).unwrap();
+    assert_eq!(decoded["path"].as_str(), Some(path.as_str()));
+    let encoded = api_arg.value.to_string();
+
+    let mut request = upload_create_request(
+        &connection(),
+        &secret(),
+        "/Synthetic.kdbx",
+        Zeroizing::new(vec![1, 2, 3]),
+    )
+    .unwrap();
+    let header = request
+        .headers
+        .iter_mut()
+        .find(|header| header.name == "Dropbox-API-Arg")
+        .unwrap();
+    header.value = api_arg.value;
+    let transport = CapturingTransport::default();
+    let (result, _) = crate::http::execute(request, &transport, &crate::SystemClock::default());
+    assert!(
+        result.is_ok(),
+        "shared HTTP policy must accept the encoded delete byte"
+    );
+    assert_eq!(
+        transport.api_args.lock().unwrap().as_slice(),
+        std::slice::from_ref(&encoded)
     );
 }
 
